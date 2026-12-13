@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -25,12 +26,13 @@ type Agent struct {
 	maxStreams int
 
 	mu        sync.Mutex
+	started   bool
+	stopped   bool
 	session   *yamux.Session
 	sem       chan struct{}
 	wg        sync.WaitGroup
 	done      chan struct{}
 	serveDone chan struct{}
-	once      sync.Once
 }
 
 func New() *Agent {
@@ -67,12 +69,22 @@ func (a *Agent) Start(token, endpoint string) error {
 	}
 
 	a.mu.Lock()
+	if a.started || a.stopped {
+		stopped := a.stopped
+		a.mu.Unlock()
+		session.Close()
+		if stopped {
+			return errors.New("agent: stopped")
+		}
+		return errors.New("agent: already started")
+	}
+	a.started = true
 	a.session = session
 	a.sem = make(chan struct{}, a.maxStreams)
 	a.serveDone = make(chan struct{})
+	a.wg.Add(1)
 	a.mu.Unlock()
 
-	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		defer close(a.serveDone)
@@ -82,16 +94,21 @@ func (a *Agent) Start(token, endpoint string) error {
 }
 
 func (a *Agent) Stop() {
-	a.once.Do(func() {
-		close(a.done)
-		a.mu.Lock()
-		session := a.session
+	a.mu.Lock()
+	if a.stopped {
 		a.mu.Unlock()
-		if session != nil {
-			session.Close()
-		}
 		a.wg.Wait()
-	})
+		return
+	}
+	a.stopped = true
+	close(a.done)
+	session := a.session
+	a.mu.Unlock()
+
+	if session != nil {
+		session.Close()
+	}
+	a.wg.Wait()
 }
 
 func (a *Agent) acceptLoop(session *yamux.Session) {
@@ -121,13 +138,14 @@ func (a *Agent) handleStream(stream *yamux.Stream) {
 		return
 	}
 
+	sem := a.sem
 	select {
-	case a.sem <- struct{}{}:
+	case sem <- struct{}{}:
 	default:
 		writeStatus(stream, relay.ErrPrefix+"limit")
 		return
 	}
-	defer func() { <-a.sem }()
+	defer func() { <-sem }()
 
 	conn, err := net.DialTimeout("tcp", target, dialTimeout)
 	if err != nil {

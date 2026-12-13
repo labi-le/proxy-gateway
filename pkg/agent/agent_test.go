@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -306,4 +307,165 @@ func TestAgentStopIdempotent(t *testing.T) {
 	if _, err := gateway.OpenStream(); err == nil {
 		t.Fatal("gateway opened a stream on a stopped agent")
 	}
+}
+
+type bufferedConn struct {
+	io.Reader
+	io.WriteCloser
+}
+
+func holdingGateway(t *testing.T, token string) (string, <-chan struct{}, func(), <-chan gatewayResult) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	accepted := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(releaseCh) }) }
+	t.Cleanup(release)
+
+	ch := make(chan gatewayResult, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			ch <- gatewayResult{err: err}
+			return
+		}
+		close(accepted)
+		<-releaseCh
+		br := bufio.NewReaderSize(conn, 64<<10)
+		line, err := br.ReadString('\n')
+		if err != nil {
+			conn.Close()
+			ch <- gatewayResult{err: err}
+			return
+		}
+		if line != token+"\n" {
+			conn.Close()
+			ch <- gatewayResult{err: fmt.Errorf("token length = %d, want %d", len(line), len(token)+1)}
+			return
+		}
+		session, err := yamux.Server(&bufferedConn{Reader: br, WriteCloser: conn}, nil)
+		if err != nil {
+			conn.Close()
+		}
+		ch <- gatewayResult{session: session, err: err}
+	}()
+	return ln.Addr().String(), accepted, release, ch
+}
+
+func TestAgentStopDuringStart(t *testing.T) {
+	token := strings.Repeat("t", 8<<20)
+	endpoint, accepted, release, sessions := holdingGateway(t, token)
+
+	a := New()
+	startErr := make(chan error, 1)
+	go func() { startErr <- a.Start(token, endpoint) }()
+
+	select {
+	case <-accepted:
+	case <-time.After(testTimeout):
+		t.Fatal("gateway did not accept the agent")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(testTimeout):
+		t.Fatal("Stop blocked during Start")
+	}
+
+	release()
+
+	select {
+	case err := <-startErr:
+		if err == nil {
+			t.Fatal("Start succeeded after Stop")
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("Start did not return")
+	}
+
+	a.mu.Lock()
+	session := a.session
+	serveDone := a.serveDone
+	a.mu.Unlock()
+	if session != nil {
+		t.Fatal("Start published a session after Stop")
+	}
+	if serveDone != nil {
+		select {
+		case <-serveDone:
+		default:
+			t.Fatal("accept loop started after Stop")
+		}
+	}
+
+	select {
+	case r := <-sessions:
+		if r.err != nil {
+			t.Fatalf("fake gateway: %v", r.err)
+		}
+		select {
+		case <-r.session.CloseChan():
+		case <-time.After(testTimeout):
+			t.Fatal("gateway session stayed open after Stop")
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("fake gateway never completed the handshake")
+	}
+}
+
+func TestAgentDoubleStart(t *testing.T) {
+	target, release := slowServer(t)
+	endpoint, sessions := fakeGateway(t, "one")
+	second, _ := fakeGateway(t, "two")
+
+	a := New()
+	if err := a.Start("one", endpoint); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	gateway := waitSession(t, sessions)
+
+	stream := openStream(t, gateway)
+	if err := relay.WriteLine(stream, target); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if status := readStatus(t, stream); status != relay.StatusOK {
+		t.Fatalf("status = %q, want %q", status, relay.StatusOK)
+	}
+
+	err := a.Start("two", second)
+	if err == nil {
+		t.Fatal("second Start succeeded")
+	}
+	if !strings.Contains(err.Error(), "already started") {
+		t.Fatalf("second Start error = %v, want \"agent: already started\"", err)
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(testTimeout):
+		t.Fatal("Stop blocked after a double Start")
+	}
+
+	select {
+	case <-gateway.CloseChan():
+	case <-time.After(testTimeout):
+		t.Fatal("first gateway session is still open after Stop")
+	}
+	release()
 }
