@@ -247,6 +247,38 @@ func TestAgentBadTarget(t *testing.T) {
 	}
 }
 
+func TestAgentStopWhileTargetSilent(t *testing.T) {
+	silent, release := slowServer(t)
+	endpoint, sessions := fakeGateway(t, "tok")
+
+	a := New()
+	if err := a.Start("tok", endpoint); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	gateway := waitSession(t, sessions)
+
+	stream := openStream(t, gateway)
+	if err := relay.WriteLine(stream, silent); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if status := readStatus(t, stream); status != relay.StatusOK {
+		t.Fatalf("status = %q, want %q", status, relay.StatusOK)
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		a.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(testTimeout):
+		t.Fatal("Stop blocked on a silent target")
+	}
+
+	release()
+}
+
 func TestAgentStopIdempotent(t *testing.T) {
 	endpoint, sessions := fakeGateway(t, "tok")
 

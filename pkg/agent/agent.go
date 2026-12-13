@@ -131,6 +131,16 @@ func (a *Agent) handleStream(stream *yamux.Stream) {
 	}
 	defer conn.Close()
 
+	proxyDone := make(chan struct{})
+	defer close(proxyDone)
+	go func() {
+		select {
+		case <-a.done:
+			conn.Close()
+		case <-proxyDone:
+		}
+	}()
+
 	if err := relay.WriteLine(stream, relay.StatusOK); err != nil {
 		return
 	}
