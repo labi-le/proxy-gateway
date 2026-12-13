@@ -15,6 +15,7 @@ const (
 	maxLineLen        = 4096
 	dialTimeout       = 10 * time.Second
 	handshakeTimeout  = 10 * time.Second
+	writeTimeout      = 10 * time.Second
 	idleTimeout       = 90 * time.Second
 )
 
@@ -115,18 +116,22 @@ func (a *Agent) handleStream(stream *yamux.Stream) {
 	if err != nil {
 		return
 	}
+	// The header read deadline must not cover the dial or the status write.
+	if err := stream.SetDeadline(time.Time{}); err != nil {
+		return
+	}
 
 	select {
 	case a.sem <- struct{}{}:
 	default:
-		relay.WriteLine(stream, relay.ErrPrefix+"limit")
+		writeStatus(stream, relay.ErrPrefix+"limit")
 		return
 	}
 	defer func() { <-a.sem }()
 
 	conn, err := net.DialTimeout("tcp", target, dialTimeout)
 	if err != nil {
-		relay.WriteLine(stream, relay.ErrPrefix+err.Error())
+		writeStatus(stream, relay.ErrPrefix+err.Error())
 		return
 	}
 	defer conn.Close()
@@ -141,13 +146,20 @@ func (a *Agent) handleStream(stream *yamux.Stream) {
 		}
 	}()
 
-	if err := relay.WriteLine(stream, relay.StatusOK); err != nil {
+	if err := writeStatus(stream, relay.StatusOK); err != nil {
 		return
 	}
-	// A lingering handshake deadline would terminate the proxied stream.
+	// A lingering write deadline would terminate the proxied stream.
 	if err := stream.SetDeadline(time.Time{}); err != nil {
 		return
 	}
 
 	relay.Proxy(stream, conn, idleTimeout)
+}
+
+func writeStatus(stream *yamux.Stream, status string) error {
+	if err := stream.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+	return relay.WriteLine(stream, status)
 }
