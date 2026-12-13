@@ -9,5 +9,7 @@ context.md
 result
 result-*
 __pycache__/
+agent.aar
+*.test
 .scratch/
 .worktrees/
