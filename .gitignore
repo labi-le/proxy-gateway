@@ -1,0 +1,13 @@
+.idea/
+context.md
+.playwright-mcp/
+.omo/
+.omp/config.yml
+.omp/config.yml.lock
+.omp/*-local.yml
+.omp/*.lock
+result
+result-*
+__pycache__/
+.scratch/
+.worktrees/
