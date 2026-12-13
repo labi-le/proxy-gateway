@@ -23,7 +23,7 @@ func main() {
 	if err := a.Start(*token, *endpoint); err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("agent: connected to %s", *endpoint)
+	log.Printf("agent: started, endpoint %s", *endpoint)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
