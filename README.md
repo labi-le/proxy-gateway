@@ -18,24 +18,27 @@ curl -x http://localhost:8080 https://example.com -s -o /dev/null -w '%{http_cod
 
 Both binaries share the `-token` value (Makefile default: `dev-token`).
 
+The agent SDK is gomobile-compatible; `make aar` runs
+`gomobile bind -target=android` for `pkg/agent` (needs a local Android SDK/NDK).
+
 ## Decisions
 
-- **yamux** — mature and actively maintained, with per-stream flow control and
-  keepalive out of the box; a custom muxer is not worth it here.
-- **Asynchronous `Start()`** — `agent.Start()` dials, sends the token and
-  returns once the session is up; streams are served in the background, so a
-  mobile host never blocks its UI thread while the agent runs.
-- **One-shot `Agent`** — after `Stop()` an instance cannot be reused. To
-  reconnect, call `Stop()` on the old agent, discard it, and create a fresh
-  `agent.New()` before calling `Start()` again.
+- yamux: maintained, with per-stream flow control and keepalive out of the
+  box; a custom muxer is not worth it here.
+- `agent.Start()` dials and sends the token synchronously (up to ~10s on a
+  dead endpoint), then serves streams in the background. Call it off the UI
+  thread; the returned agent never blocks it afterwards.
+- One-shot `Agent`: after `Stop()` an instance cannot be reused. To reconnect,
+  call `Stop()` on the old agent, discard it, and `Start()` a fresh
+  `agent.New()`.
 
 ## Android production risks
 
-1. **Doze / background limits** kill long-lived TCP sockets — run the agent in
-   a foreground service and rely on yamux keepalive.
-2. **Network changes and NAT rebinding** (Wi-Fi ↔ cellular, carrier-grade NAT)
-   break the tunnel — the host app must reconnect with exponential backoff by
-   calling `Stop()` on the old agent and starting a fresh `agent.New()`; a
-   stopped instance cannot be restarted.
-3. **No TLS between agent and gateway** — the shared token can be sniffed and
-   replayed — use mTLS or WireGuard for the agent link.
+1. Doze and background limits kill long-lived TCP sockets: run the agent in a
+   foreground service and rely on yamux keepalive.
+2. Network changes and NAT rebinding (Wi-Fi ↔ cellular, carrier-grade NAT)
+   break the tunnel. The host app must detect connectivity loss and reconnect
+   with exponential backoff (new `agent.New()` + `Start()`, see above); the
+   SDK does not yet expose a session-state callback to observe the loss.
+3. No TLS between agent and gateway: the shared token can be sniffed and
+   replayed. Use mTLS or WireGuard for the agent link.
