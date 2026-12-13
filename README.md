@@ -9,6 +9,16 @@ curl ──CONNECT──► gateway :8080 ──yamux──► agent :9090 ─�
 
 ## Run
 
+With Go 1.23+:
+
+```sh
+go run ./cmd/gateway -token dev-token   # terminal 1
+go run ./cmd/agent -token dev-token -endpoint localhost:9090   # terminal 2
+curl -x http://localhost:8080 https://example.com -s -o /dev/null -w '%{http_code}\n'  # 200
+```
+
+Or via nix (`make run-gateway` / `make run-agent` wrap the same binaries):
+
 ```sh
 nix-shell
 make run-gateway   # terminal 1
