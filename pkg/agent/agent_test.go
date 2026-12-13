@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -314,6 +315,45 @@ type bufferedConn struct {
 	io.WriteCloser
 }
 
+func multiGateway(t *testing.T, token string) (string, *atomic.Int32, <-chan gatewayResult) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	accepted := &atomic.Int32{}
+	sessions := make(chan gatewayResult, 2)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go func() {
+				got, err := relay.ReadLine(conn, 4096)
+				if err != nil {
+					conn.Close()
+					return
+				}
+				if got != token {
+					conn.Close()
+					return
+				}
+				session, err := yamux.Server(conn, nil)
+				if err != nil {
+					conn.Close()
+					return
+				}
+				sessions <- gatewayResult{session: session}
+			}()
+		}
+	}()
+	return ln.Addr().String(), accepted, sessions
+}
+
 func holdingGateway(t *testing.T, token string) (string, <-chan struct{}, func(), <-chan gatewayResult) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -468,4 +508,56 @@ func TestAgentDoubleStart(t *testing.T) {
 		t.Fatal("first gateway session is still open after Stop")
 	}
 	release()
+}
+
+func TestAgentDoubleStartSameGateway(t *testing.T) {
+	echo := echoServer(t)
+	endpoint, accepted, sessions := multiGateway(t, "tok")
+
+	a := New()
+	if err := a.Start("tok", endpoint); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Stop()
+	gateway := waitSession(t, sessions)
+
+	err := a.Start("tok", endpoint)
+	if err == nil {
+		t.Fatal("second Start succeeded")
+	}
+	if !strings.Contains(err.Error(), "already started") {
+		t.Fatalf("second Start error = %v, want \"agent: already started\"", err)
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("gateway accepted %d connections, want 1", got)
+	}
+
+	select {
+	case <-gateway.CloseChan():
+		t.Fatal("rejected Start closed the live gateway session")
+	default:
+	}
+
+	stream := openStream(t, gateway)
+	if err := relay.WriteLine(stream, echo); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if status := readStatus(t, stream); status != relay.StatusOK {
+		t.Fatalf("status = %q, want %q", status, relay.StatusOK)
+	}
+	if err := stream.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear deadline: %v", err)
+	}
+
+	payload := []byte("live tunnel after rejected Start")
+	if _, err := stream.Write(payload); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(stream, got); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo = %q, want %q", got, payload)
+	}
 }

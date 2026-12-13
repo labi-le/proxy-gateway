@@ -27,6 +27,7 @@ type Agent struct {
 
 	mu        sync.Mutex
 	started   bool
+	starting  bool
 	stopped   bool
 	session   *yamux.Session
 	sem       chan struct{}
@@ -43,6 +44,24 @@ func New() *Agent {
 }
 
 func (a *Agent) Start(token, endpoint string) error {
+	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return errors.New("agent: stopped")
+	}
+	if a.started || a.starting {
+		a.mu.Unlock()
+		return errors.New("agent: already started")
+	}
+	a.starting = true
+	a.mu.Unlock()
+
+	defer func() {
+		a.mu.Lock()
+		a.starting = false
+		a.mu.Unlock()
+	}()
+
 	conn, err := net.DialTimeout("tcp", endpoint, dialTimeout)
 	if err != nil {
 		return err
@@ -79,6 +98,7 @@ func (a *Agent) Start(token, endpoint string) error {
 		return errors.New("agent: already started")
 	}
 	a.started = true
+	a.starting = false
 	a.session = session
 	a.sem = make(chan struct{}, a.maxStreams)
 	a.serveDone = make(chan struct{})
